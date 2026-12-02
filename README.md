@@ -46,6 +46,26 @@ This starts four containers:
 
 The `mongodb-seed` container waits for MongoDB to be healthy, then restores the `BlocksRootDb` and `BlocksConfiguration` databases from the BSON dump files in this repo. It exits automatically once the restore is complete.
 
+## MongoDB replica set (local transactions)
+
+The local MongoDB runs as a **one-node replica set `rs0`**, because MongoDB transactions need a replica set. Without it, all-or-nothing work such as `atomic: true` batches of the Data gateway is refused locally (`501 ATOMIC_NOT_SUPPORTED`).
+
+- **Start-up order.** `mongodb` starts `mongod --replSet rs0 --keyFile /data/configdb/keyfile --bind_ip_all --oplogSize 1024`. `mongodb-seed` first runs [mongo-replica-set.js](mongo-replica-set.js), which initiates `rs0` (or repairs its member host) and waits up to 60 s for the node to become writable primary; only then does it restore the dumps and apply `configure.js`. If that step fails, the seed exits non-zero and no app container starts.
+- **Member host.** The single member is registered as `HOST_IP:MONGO_HOST_PORT`, the same address as the host-IP connection strings (`APP_DB_CONNECTION`, the tenant `DbConnectionString`), so drivers that discover the set land on a reachable address. `source run.sh` detects `HOST_IP` (as deployment mode does) and exports it without writing it to `.env`. Detection uses `ip route` / `hostname -I`, which macOS does not have: on macOS (Docker Desktop) pin `HOST_IP=<your LAN IP>` in `.env`. With raw `docker compose` and no `HOST_IP`, the member is `mongodb:27017`, reachable only inside the Compose network; the seed prints a warning.
+- **Pinning `HOST_IP`.** Set `HOST_IP=<ip>` in `.env` to choose the address. When it changes (pinned, or a new network), the next start force-reconfigures the member to the new address and keeps the data. A `HOST_IP` already exported in your shell (for example by an earlier `source run.sh`) counts as pinned: after a network change, open a new shell or `unset HOST_IP` first.
+- **Connection strings.** The strings `run.sh` exports for host apps use `localhost` with `directConnection=true`, so they work whatever member host is registered. All in-container tools (healthcheck, restore, `configure.js`) connect with `directConnection=true` too.
+- **Keyfile.** Replica-set members authenticate with a keyfile. It is generated fresh (random, mode `0400`) inside the container on every start and is never written to this repository, `.env` or the logs. It lives in the image's `/data/configdb` volume, an anonymous Docker volume; `down -v` removes it, while `down` without `-v` can leave an unused one behind (`docker volume prune` cleans those up). Credentials (`MONGO_USER` / `MONGO_PASS`) and authentication are unchanged.
+- **Existing data.** An existing standalone `mongo_data` volume is converted in place on the next start: all databases are kept; MongoDB adds the oplog (capped at 1024 MB) and the set config.
+- **Check it.**
+
+  ```bash
+  mongosh "$BlocksSecret__DatabaseConnectionString" --quiet --eval 'db.hello().setName + " " + db.hello().isWritablePrimary'
+  # rs0 true
+  ```
+
+- **Reset.** `docker compose --profile infra down -v` removes the volume; the next start initiates a fresh set. A volume initiated under another set name stops the seed with `replica set name is <name>, expected rs0; remove the mongo_data volume or fix it by hand` (or `mongod` itself refuses to start).
+- **Revert.** Starting `mongod` without `--replSet` on an initiated volume runs it standalone with its data readable; MongoDB logs a warning about the leftover replica-set config in the `local` database.
+
 ## Run the full stack (deployment host)
 
 ```bash

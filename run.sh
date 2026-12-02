@@ -480,8 +480,8 @@ _run_deploy() {
     echo
     if [[ $want_infra -eq 1 ]]; then
       echo "  Infra:"
-      echo "    + mongodb       mongo:8                 host :${MONGO_HOST_PORT} -> 27017"
-      echo "    + mongodb-seed  mongo:8                 one-shot DB restore, then exits"
+      echo "    + mongodb       mongo:8                 one-node replica set rs0, host :${MONGO_HOST_PORT} -> 27017"
+      echo "    + mongodb-seed  mongo:8                 replica-set init, then one-shot DB restore, then exits"
       echo "    + redis         redis:8-alpine          host :${REDIS_HOST_PORT} -> 6379"
       echo "    + rabbitmq      rabbitmq:3-management   host :${RABBITMQ_HOST_PORT} -> 5672, :${RABBITMQ_MGMT_PORT} -> 15672"
     fi
@@ -578,8 +578,22 @@ for _v in MONGO_USER MONGO_PASS MONGO_HOST_PORT REDIS_HOST_PORT \
   fi
 done
 
-# Compose the .NET connection strings from the base variables.
-_mongo="mongodb://${MONGO_USER}:${MONGO_PASS}@localhost:${MONGO_HOST_PORT}/?authSource=admin"
+# Resolve the host IP as deployment mode does (a HOST_IP pinned in .env wins).
+# mongodb-seed registers the replica-set member as HOST_IP:MONGO_HOST_PORT, and
+# configure.sh falls back to it for the tenant connection string. Exported only,
+# not written to .env, so after a network change a new shell (or `unset HOST_IP`)
+# gets a fresh IP on the next `source run.sh`.
+HOST_IP="${HOST_IP:-$(_host_ip)}"
+if [[ -n "$HOST_IP" ]]; then
+  export HOST_IP
+else
+  echo "run.sh: could not detect host IP — set HOST_IP=<ip> in .env" >&2
+fi
+
+# Compose the .NET connection strings from the base variables. MongoDB is a
+# one-node replica set; directConnection=true keeps host apps on localhost
+# whatever member host the set has registered.
+_mongo="mongodb://${MONGO_USER}:${MONGO_PASS}@localhost:${MONGO_HOST_PORT}/?authSource=admin&directConnection=true"
 
 export BlocksSecret__CacheConnectionString="localhost:${REDIS_HOST_PORT},abortConnect=false"
 export BlocksSecret__MessageConnectionString="amqp://${RABBITMQ_USER}:${RABBITMQ_PASS}@localhost:${RABBITMQ_HOST_PORT}"

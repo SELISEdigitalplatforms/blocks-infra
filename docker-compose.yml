@@ -26,6 +26,11 @@
 #     running on the host (e.g. `dotnet run` via run.sh).
 #   * Workers have no VIRTUAL_HOST/LETSENCRYPT_HOST — they only consume
 #     RabbitMQ and are not reachable from outside the Compose network.
+#   * MongoDB runs as the one-node replica set rs0 so that transactions work
+#     (e.g. `atomic: true` Data gateway batches). mongodb-seed initiates it
+#     (mongo-replica-set.js) with the member HOST_IP:MONGO_HOST_PORT, or
+#     mongodb:27017 when HOST_IP is empty, before it restores the dumps.
+#     In-container tools connect with directConnection=true. See README.
 # ============================================================================
 
 x-app-env: &app-env
@@ -106,9 +111,23 @@ services:
       MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASS}
     volumes:
       - mongo_data:/data/db
+    # One-node replica set rs0 with internal keyfile authentication. As root, the
+    # wrapper writes a fresh random keyfile on every start (a one-member set never
+    # needs the old one; it is never persisted to the repo, .env or logs), then
+    # hands over to the image entrypoint, which chowns /data/configdb to mongodb.
+    # The oplog is capped at 1024 MB instead of 5% of free disk.
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -eo pipefail
+        umask 077
+        head -c 756 /dev/urandom | base64 -w0 > /data/configdb/keyfile
+        chmod 0400 /data/configdb/keyfile
+        exec docker-entrypoint.sh mongod --replSet rs0 --keyFile /data/configdb/keyfile --bind_ip_all --oplogSize 1024
+    # Liveness only: also healthy before the set is initiated, so the seed can start.
     healthcheck:
       test:
-        ["CMD", "mongosh", "--quiet", "mongodb://${MONGO_USER}:${MONGO_PASS}@localhost:27017/admin", "--eval", "db.runCommand({ ping: 1 }).ok"]
+        ["CMD", "mongosh", "--quiet", "mongodb://${MONGO_USER}:${MONGO_PASS}@localhost:27017/admin?directConnection=true", "--eval", "db.runCommand({ ping: 1 }).ok"]
       interval: 10s
       timeout: 10s
       retries: 15
@@ -124,20 +143,27 @@ services:
     environment:
       MONGO_USER: ${MONGO_USER}
       MONGO_PASS: ${MONGO_PASS}
+      # Replica-set member host: HOST_IP:MONGO_HOST_PORT (the address host apps
+      # and the tenant connection string use), else mongodb:27017.
+      HOST_IP: "${HOST_IP:-}"
+      MONGO_HOST_PORT: "${MONGO_HOST_PORT}"
     volumes:
       - "./BlocksRootDb:/dump/BlocksRootDb:ro"
       - "./BlocksConfiguration:/dump/BlocksConfiguration:ro"
       - "./configure.js:/configure.js:ro"
+      - "./mongo-replica-set.js:/mongo-replica-set.js:ro"
     entrypoint: ["/bin/bash"]
     command:
       - "-c"
       - |
         set -e
+        echo 'Initiating replica set rs0...'
+        mongosh --quiet "mongodb://${MONGO_USER}:${MONGO_PASS}@mongodb:27017/admin?authSource=admin&directConnection=true" /mongo-replica-set.js
         echo 'Starting MongoDB restore...'
-        mongorestore --drop --db=BlocksRootDb --uri="mongodb://${MONGO_USER}:${MONGO_PASS}@mongodb:27017/?authSource=admin" /dump/BlocksRootDb
-        mongorestore --drop --db=BlocksConfiguration --uri="mongodb://${MONGO_USER}:${MONGO_PASS}@mongodb:27017/?authSource=admin" /dump/BlocksConfiguration
+        mongorestore --drop --db=BlocksRootDb --uri="mongodb://${MONGO_USER}:${MONGO_PASS}@mongodb:27017/?authSource=admin&directConnection=true" /dump/BlocksRootDb
+        mongorestore --drop --db=BlocksConfiguration --uri="mongodb://${MONGO_USER}:${MONGO_PASS}@mongodb:27017/?authSource=admin&directConnection=true" /dump/BlocksConfiguration
         echo 'Restore completed. Applying client configuration...'
-        mongosh "mongodb://${MONGO_USER}:${MONGO_PASS}@mongodb:27017/BlocksRootDb?authSource=admin" /configure.js
+        mongosh "mongodb://${MONGO_USER}:${MONGO_PASS}@mongodb:27017/BlocksRootDb?authSource=admin&directConnection=true" /configure.js
         echo 'Configuration applied. Settling for 20s before apps start...'
         sleep 20
         echo 'Done.'
