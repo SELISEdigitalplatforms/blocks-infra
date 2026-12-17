@@ -1,161 +1,134 @@
-# blocks-infra
+# blocks-infra: onboard a client onto SELISE Blocks
 
-Compose stack for the Blocks platform. Runs:
+Sets up SELISE Blocks in a **client's own environment**: their MongoDB, Azure Key Vault, file
+storage and mail server. The Blocks services run from the public `blocksos/prod-*` images.
 
-- **Infra** — MongoDB, Redis, RabbitMQ (with automatic Mongo seeding).
-- **Apps** — 10 web APIs + 10 background workers, pulled from Docker Hub.
-- **Edge** — `nginx-proxy` + `acme-companion` reverse proxy that auto-provisions Let's Encrypt certs for every web app subdomain.
+**AI agents and anyone running this:** follow [AGENTS.md](AGENTS.md). It gives the exact order,
+how to tell each step worked, and what to do when one fails.
 
-Everything lives in a single `docker-compose.yml` split by **profiles** so you can start a slice (e.g. infra only for local dev) or the whole stack.
+## The Blocks services
 
-## Prerequisites
+The platform is four services. Data, logic, localization and monitor are no longer separate
+services: they are areas of the OS service (`https://os.<DOMAIN>/api/<area>/...`).
 
-- [Docker](https://docs.docker.com/get-docker/) with Docker Compose.
-- For the `edge` / `apps` profiles: a public host with DNS for `*.${DOMAIN}` pointing at it and ports `80` / `443` open.
+| URL | Service | Images (`blocksos/…`) |
+|---|---|---|
+| `https://os.<DOMAIN>` | blocks-os-net-react: console + os, data, logic, localization, monitor | `prod-blocks-os-net-react-api`, `-worker`, `-lmt-worker` |
+| `https://iam.<DOMAIN>` | blocks-iam | `prod-blocks-iam`, `prod-blocks-iam-worker` |
+| `https://release.<DOMAIN>` | blocks-release | `prod-blocks-release`, `prod-blocks-release-worker` |
+| `https://utilities.<DOMAIN>` | blocks-utilities | `prod-blocks-utilities`, `prod-blocks-utilities-worker` |
 
-## Profiles
+Every image listens on port `5000`. Tags are commit SHAs. The `-api` and `-worker` images of a
+service share a tag, and there is no `latest`. Agents and Studio are optional: their URLs are
+configured by `setup.sh` (`AGENTS_URL`, `STUDIO_URL`), but they are not in `deploy/`.
 
-| Profile | What it starts | When you use it |
-| --- | --- | --- |
-| `infra` | mongodb, mongodb-seed, redis, rabbitmq | Local dev — run alongside `dotnet run` on the host |
-| `edge` | nginx-proxy + acme-companion | Deployment host — TLS termination + Let's Encrypt |
-| `apps` | All 10 web APIs + 10 workers | Deployment host — every Blocks service |
-| `os`, `iam`, `data`, `agents`, `logic`, `localization`, `monitor`, `release`, `studio`, `utilities` | The matching `*-api` + `*-worker` pair only | Bring up a single service group |
+## Contents
 
-## Start the infrastructure (local dev)
+| Path | What it is |
+|---|---|
+| `setup.sh` | The onboarding script. One command per step. |
+| `client.env.example` | The client's settings. Copy it to `client.env` and fill it in. |
+| `configure.js` | Applies `client.env` to the databases (run by `setup.sh`) |
+| `storage-seed.js` | Copies the storage configuration to the new-project seed (run by step 4) |
+| `deploy/docker-compose.yml` | Step 3 on a Docker host: the services, TLS (Let's Encrypt), the public JWT certificate, optional Redis/RabbitMQ/MongoDB |
+| `template/` | Template databases (not in git, see [The template](#the-template)) |
+| `template-tools/` | Builds `template/` from a Blocks environment, with credentials removed |
 
-```bash
-docker compose --profile infra up -d
-```
+## Requirements
 
-Or use `run.sh`, which does the same thing **and** exports the connection strings for `dotnet run`:
+**Tools:** `bash` (Linux/macOS, or Git Bash on Windows), `mongosh`, MongoDB Database Tools
+(`mongorestore`), `openssl` and `curl`. For `deploy/`, Docker with Compose. `az` is only needed for
+`CERT_STORAGE=keyvault` without a service principal.
 
-```bash
-source run.sh        # brings up infra + exports BlocksSecret__* into your shell
-dotnet run           # picks up MongoDB / Redis / RabbitMQ
-```
+**From the client:**
+- a MongoDB, with a user that can write `BlocksRootDb` and `BlocksConfiguration` (or use the
+  `mongodb` profile of `deploy/`)
+- an Azure Key Vault, and a service principal or managed identity that can read and write its secrets
+- a domain: DNS for `os`, `iam`, `release` and `utilities.<DOMAIN>`
+- file storage (Azure Blob, AWS S3, an S3-compatible store or SFTP) and an SMTP server
 
-This starts four containers:
-
-| Container | Service | Host port |
-| --- | --- | --- |
-| `mongodb` | MongoDB 8 | `27018` |
-| `mongodb-seed` | Seed runner (exits after restore) | — |
-| `rabbitmq` | RabbitMQ 3 with Management UI | `5672`, `15672` |
-| `redis` | Redis 8 | `6379` |
-
-The `mongodb-seed` container waits for MongoDB to be healthy, then restores the `BlocksRootDb` and `BlocksConfiguration` databases from the BSON dump files in this repo. It exits automatically once the restore is complete.
-
-## Run the full stack (deployment host)
-
-```bash
-# 1. Set the deployment variables in .env
-#    DOMAIN=dev.mycompany.com
-#    LETSENCRYPT_EMAIL=ops@mycompany.com
-#    BLOCKS_VERSION=1.4.2
-#
-# 2. If any images are in a private registry:
-docker login
-
-# 3. Pre-pull every app image (optional but speeds up the first up)
-docker compose --profile apps pull
-
-# 4. Bring everything up
-docker compose --profile infra --profile apps --profile edge up -d
-```
-
-Each web app is reachable at `https://<subdomain>.${DOMAIN}`:
-
-| Service | Subdomain | Internal port |
-| --- | --- | --- |
-| blocks-os | `os` | 5000 |
-| blocks-iam | `iam` | 5000 |
-| blocks-data | `data` | 5000 |
-| blocks-agents | `agents` | 8000 |
-| blocks-logic | `logic` | 5000 |
-| blocks-localization | `localization` | 5000 |
-| blocks-monitor | `monitor` | 5000 |
-| blocks-release | `release` | 5000 |
-| blocks-studio | `studio` | 5000 |
-| blocks-utilities | `utilities` | 5000 |
-
-Workers are not exposed via nginx — they consume from RabbitMQ inside the Compose network.
-
-## Bring up a single service group
-
-Useful when infra is already running and you want to recycle one service pair:
+## The five steps
 
 ```bash
-docker compose --profile iam up -d       # iam-api + iam-worker only
-docker compose --profile iam pull        # pull just IAM images
-docker compose --profile iam restart     # restart just IAM
+cp client.env.example client.env      # fill in
+
+bash setup.sh db         # 1 database: restore template/, apply client.env
+bash setup.sh cert       # 2 JWT signing certificate -> output/blocks-public.pfx
+                         # 3 deploy the services, then:
+bash setup.sh check      #   verify step 3
+bash setup.sh storage    # 4 file storage (keys go to the Key Vault)
+bash setup.sh mail       # 5 mail password (goes to the Key Vault)
+
+bash setup.sh status     # what's done, and the next step
 ```
 
-> The per-service profiles do **not** auto-start infra. Run `--profile infra` first (or leave it running).
+The order matters:
+- The services can't start without the database (step 1).
+- Steps 4–5 sign in to IAM, and IAM signs with the certificate (step 2).
+- Steps 4–5 call the running OS service, because only it can write secrets into the client's Key
+  Vault (step 3).
 
-## Update an app to a new image tag
+Step 1 generates `INSTALL_SECRET` and saves it in `client.env`. Every client secret and certificate
+password is derived from it. Keep `client.env` in a secret manager: every later run needs the same file.
+
+### Step 3 on a Docker host
 
 ```bash
-# Bump BLOCKS_VERSION in .env (or override one image: line in docker-compose.yml)
-docker compose --profile apps pull
-docker compose --profile apps up -d      # recreates containers using new images
+docker compose -f deploy/docker-compose.yml --env-file client.env --profile edge --profile apps up -d
 ```
 
-## Configure your local application
+| Profile | Starts | When |
+|---|---|---|
+| `apps` | all service containers (per service: `os`, `iam`, `release`, `utilities`) | always |
+| `edge` | `nginx-proxy` + `acme-companion` (Let's Encrypt for every service URL), and `output/blocks-public.pfx` at `https://os.<DOMAIN>/certs/blocks-public.pfx` | the host is the public entry point |
+| `infra` | Redis, RabbitMQ | the client has neither |
+| `mongodb` | MongoDB | the client has none. Run it before step 1, and set `TENANT_DB_CONNECTION_STRING` to the in-network address (`…@mongodb:27017/…`) |
 
-`.env` holds the single source of truth for credentials and ports. It has two kinds of entries:
+With the `edge` profile, set `PUBLIC_CERT_URL=https://os.<DOMAIN>/certs/blocks-public.pfx`. DNS of the
+four service hosts must point at this host, with ports 80 and 443 open.
 
-1. **Base variables** (`MONGO_*`, `REDIS_HOST_PORT`, `RABBITMQ_*`) — interpolated by `docker-compose.yml` into the containers, and also read by `run.sh` to compose the .NET connection strings at launch.
-2. **Application config** (`BlocksSecret__*DatabaseName`, `BlocksSecret__EnableHsts`, `BLOCKS_VAULT_TYPE`) — non-derivable values consumed literally by .NET services.
+On Kubernetes or another platform, devops uses the same images and the environment variables in
+[deploy/docker-compose.yml](deploy/docker-compose.yml): `BLOCKS_VAULT_TYPE=1`, the
+`BlocksSecret__*` connection strings and `KeyVault__*`. The full checklist is in
+[AGENTS.md](AGENTS.md#step-3-deploy-the-blocks-services-user-or-devops-then-verify).
 
-To use with a Blocks service, copy `.env` **and** `run.sh` into the service root, then launch via the shim:
+### Finish
+
+1. Clear Redis (`FLUSHALL`) and restart the services.
+2. At `OS_URL`, use **Forgot password** for `cloudsuperadmin@yopmail.com` and set a new password.
+   Until then, the account still has the template's development password.
+3. Create a project and upload a file.
+
+## Later changes
+
+| Need | Command |
+|---|---|
+| Re-apply changed settings (URLs, mail server, …) | `bash setup.sh db --reconfigure`, then `FLUSHALL` Redis and restart |
+| Change file storage (replaces `Default`) | `bash setup.sh storage` |
+| Change the mail password | `bash setup.sh mail` |
+| Move the private certificate (MongoDB ↔ Key Vault) | change `CERT_STORAGE`, then `bash setup.sh cert` |
+| New JWT certificate (signs everyone out) | `FORCE_CERT=1 bash setup.sh cert`, serve the new public file, `FLUSHALL` Redis |
+| Update the services | change `*_TAG` in `client.env`, then `docker compose … pull` and `up -d` |
+| Wipe and restore from the template (destroys the data) | `FORCE_RESTORE=1 bash setup.sh db`, then steps 2–5 |
+| Another settings file | add `--env acme.env` to any `setup.sh` command |
+
+## The template
+
+`template/` holds `BlocksRootDb` and `BlocksConfiguration` as a mongodump, plus `MANIFEST.json` and
+`EXPORT-REPORT.txt` (what was exported, and when). It is not in git. To build it from the current
+state of a Blocks environment (maintainers):
 
 ```bash
-bash run.sh                          # runs `dotnet run`
-bash run.sh dotnet run --no-launch-profile
-bash run.sh dotnet test
+# .env.dump: DUMP_MONGO_URI=mongodb://<user>:<pass>@<host>/?authSource=admin   (gitignored)
+bash template-tools/export-template.sh             # -> template/
 ```
 
-`run.sh` sources `.env`, builds the connection strings below from the base variables, exports them, and `exec`s your command. Change `MONGO_USER` / `MONGO_PASS` / `MONGO_HOST_PORT` / `REDIS_HOST_PORT` / `RABBITMQ_*` in `.env` and every downstream connection string follows — no duplication.
+The export only reads from the source. It keeps what each collection rule in
+[template-tools/template-rules.js](template-tools/template-rules.js) allows, then removes the source's
+credentials in a scratch copy ([sanitize-template.js](template-tools/sanitize-template.js)). Before
+using a new template, check `EXPORT-REPORT.txt` for unclassified collections. Ship the template with
+image tags from the same date.
 
-| Variable | Source | Purpose |
-| --- | --- | --- |
-| `BlocksSecret__DatabaseConnectionString` | composed by `run.sh` | Primary MongoDB connection used by all services |
-| `BlocksSecret__LogConnectionString` | composed by `run.sh` | MongoDB connection for log storage |
-| `BlocksSecret__MetricConnectionString` | composed by `run.sh` | MongoDB connection for metric storage |
-| `BlocksSecret__TraceConnectionString` | composed by `run.sh` | MongoDB connection for trace storage |
-| `BlocksSecret__CacheConnectionString` | composed by `run.sh` | Redis cache connection |
-| `BlocksSecret__MessageConnectionString` | composed by `run.sh` | RabbitMQ connection for service messaging |
-| `BlocksSecret__LmtMessageConnectionString` | composed by `run.sh` | RabbitMQ connection for LMT (logging/metrics/tracing) events |
-| `BlocksSecret__RootDatabaseName` | `.env` | Root database name (`BlocksRootDb`) |
-| `BlocksSecret__Log/Metric/TraceDatabaseName` | `.env` | Database names for LMT data |
-| `BlocksSecret__EnableHsts` | `.env` | Enable HTTP Strict Transport Security |
-| `BLOCKS_VAULT_TYPE` | `.env` | Secret provider — `1` for local (reads from env), `2` for Azure Key Vault |
-
-> Launching with plain `dotnet run` (no `run.sh`) will start the service without MongoDB/Redis/RabbitMQ connection strings. Always go through the shim for local development.
-
-## RabbitMQ Management UI
-
-Browse to [http://localhost:15672](http://localhost:15672) and log in with the `RABBITMQ_USER` / `RABBITMQ_PASS` credentials from `.env` (default `app` / `app`).
-
-## Stop and clean up
-
-```bash
-# Stop containers, keep volumes (data persists)
-docker compose --profile infra --profile apps --profile edge down
-
-# Stop and remove all data volumes (Mongo data, Let's Encrypt certs, etc.)
-docker compose --profile infra --profile apps --profile edge down -v
-```
-
-> `docker compose down` without `--profile` flags only stops services that are currently running and not profile-gated. Always pass the profiles you started with.
-
-## Dump the current database state
-
-Use [DumpDb.sh](DumpDb.sh) to export `BlocksRootDb` from the running container:
-
-```bash
-bash DumpDb.sh
-```
-
-Output is written to `/tmp/mongodump_out`.
+Upstream: `setup.sh`, `configure.js`, `storage-seed.js` and `template-tools/` come from the
+blocks-selfhost package (`db-setup/`, `scripts/`, `template-tools/`). Change them there first, then
+copy them here.

@@ -1,0 +1,251 @@
+# ============================================================================
+# Step 3 of the client onboarding: run the Blocks services in the client's environment.
+#
+# Run from the repository root, with the same client.env that setup.sh uses:
+#
+#   docker compose -f deploy/docker-compose.yml --env-file client.env --profile edge --profile apps up -d
+#
+#   os.<DOMAIN>          blocks-os-net-react: console + the os, data, logic, localization and monitor
+#                        areas (/api/<area>/...). Also serves output/blocks-public.pfx at /certs/.
+#   iam.<DOMAIN>         blocks-iam
+#   release.<DOMAIN>     blocks-release
+#   utilities.<DOMAIN>   blocks-utilities
+#
+# Profiles
+#   apps        every Blocks container; per service: os, iam, release, utilities
+#   edge        nginx-proxy + Let's Encrypt (acme-companion) + the public JWT certificate at
+#               https://os.<DOMAIN>/certs/blocks-public.pfx  (= PUBLIC_CERT_URL)
+#   infra       Redis + RabbitMQ, for a client that has neither
+#   mongodb     MongoDB, for a client that has none (then MONGO_URI for setup.sh is this one)
+#
+# MongoDB holds the configuration: steps 1-2 (setup.sh db, setup.sh cert) must be done before the
+# services start. The client's Azure Key Vault (KEYVAULT_*) is required: storage keys, the mail
+# password and project secrets are kept there.
+# ============================================================================
+
+x-app-env: &app-env
+  ASPNETCORE_ENVIRONMENT: Production
+  BLOCKS_VAULT_TYPE: "1"                       # on-prem: the BlocksSecret__* below are the bootstrap secrets
+  BlocksSecret__DatabaseConnectionString: &db "${APP_DB_CONNECTION:-${TENANT_DB_CONNECTION_STRING:-${MONGO_URI}}}"
+  BlocksSecret__LogConnectionString: *db
+  BlocksSecret__MetricConnectionString: *db
+  BlocksSecret__TraceConnectionString: *db
+  BlocksSecret__CacheConnectionString: "${APP_CACHE_CONNECTION:-redis:6379,abortConnect=false}"
+  BlocksSecret__MessageConnectionString: "${APP_MESSAGE_CONNECTION:-amqp://${RABBITMQ_USER:-blocks}:${RABBITMQ_PASS}@rabbitmq:5672}"
+  BlocksSecret__LmtMessageConnectionString: "${APP_LMT_CONNECTION:-amqp://${RABBITMQ_USER:-blocks}:${RABBITMQ_PASS}@rabbitmq:5672}"
+  BlocksSecret__RootDatabaseName: BlocksRootDb
+  BlocksSecret__LogDatabaseName: Logs
+  BlocksSecret__MetricDatabaseName: Metrics
+  BlocksSecret__TraceDatabaseName: Traces
+  BlocksSecret__EnableHsts: "true"
+  BlocksSecret__AllowedCorsOrigins: "${ALLOWED_CORS_ORIGINS:-https://os.${DOMAIN},https://iam.${DOMAIN},https://release.${DOMAIN},https://utilities.${DOMAIN}}"
+  # The client's Azure Key Vault (secret values: storage keys, mail password, project secrets).
+  KeyVault__KeyVaultUrl: "${KEYVAULT_URL:?KEYVAULT_URL is required (the client's Azure Key Vault)}"
+  KeyVault__TenantId: "${KEYVAULT_TENANT_ID:-}"
+  KeyVault__ClientId: "${KEYVAULT_CLIENT_ID:-}"
+  KeyVault__ClientSecret: "${KEYVAULT_CLIENT_SECRET:-}"
+  # Azure default credential (IAM reads the private JWT certificate with it when CERT_STORAGE=keyvault).
+  AZURE_TENANT_ID: "${KEYVAULT_TENANT_ID:-}"
+  AZURE_CLIENT_ID: "${KEYVAULT_CLIENT_ID:-}"
+  AZURE_CLIENT_SECRET: "${KEYVAULT_CLIENT_SECRET:-}"
+
+x-app: &app
+  restart: unless-stopped
+
+# Web apps: published by nginx-proxy on https://<name>.<DOMAIN>, certificate from Let's Encrypt.
+x-web-env: &web-env
+  VIRTUAL_PORT: "5000"
+
+services:
+  # ------------------------------------------------------------------ APPS — blocks-os-net-react
+  # One Api for os, data, logic, localization and monitor; one worker running every module
+  # (Worker__Modules empty = all); the LMT worker.
+  os-api:
+    <<: *app
+    profiles: [apps, os]
+    image: blocksos/prod-blocks-os-net-react-api:${OS_TAG}
+    container_name: os-api
+    environment:
+      <<: [*app-env, *web-env]
+      VIRTUAL_HOST: "os.${DOMAIN}"
+      VIRTUAL_PATH: "/"
+      LETSENCRYPT_HOST: "os.${DOMAIN}"
+
+  os-worker:
+    <<: *app
+    profiles: [apps, os]
+    image: blocksos/prod-blocks-os-net-react-worker:${OS_TAG}
+    container_name: os-worker
+    environment:
+      <<: *app-env
+      Worker__Modules: ""
+
+  os-lmt-worker:
+    <<: *app
+    profiles: [apps, os]
+    image: blocksos/prod-blocks-os-net-react-lmt-worker:${OS_TAG}
+    container_name: os-lmt-worker
+    environment:
+      <<: *app-env
+
+  # ------------------------------------------------------------------ APPS — blocks-iam
+  iam-api:
+    <<: *app
+    profiles: [apps, iam]
+    image: blocksos/prod-blocks-iam:${IAM_TAG}
+    container_name: iam-api
+    environment:
+      <<: [*app-env, *web-env]
+      VIRTUAL_HOST: "iam.${DOMAIN}"
+      LETSENCRYPT_HOST: "iam.${DOMAIN}"
+
+  iam-worker:
+    <<: *app
+    profiles: [apps, iam]
+    image: blocksos/prod-blocks-iam-worker:${IAM_TAG}
+    container_name: iam-worker
+    environment:
+      <<: *app-env
+
+  # ------------------------------------------------------------------ APPS — blocks-release
+  release-api:
+    <<: *app
+    profiles: [apps, release]
+    image: blocksos/prod-blocks-release:${RELEASE_TAG}
+    container_name: release-api
+    environment:
+      <<: [*app-env, *web-env]
+      VIRTUAL_HOST: "release.${DOMAIN}"
+      LETSENCRYPT_HOST: "release.${DOMAIN}"
+
+  release-worker:
+    <<: *app
+    profiles: [apps, release]
+    image: blocksos/prod-blocks-release-worker:${RELEASE_TAG}
+    container_name: release-worker
+    environment:
+      <<: *app-env
+
+  # ------------------------------------------------------------------ APPS — blocks-utilities
+  utilities-api:
+    <<: *app
+    profiles: [apps, utilities]
+    image: blocksos/prod-blocks-utilities:${UTILITIES_TAG}
+    container_name: utilities-api
+    environment:
+      <<: [*app-env, *web-env]
+      VIRTUAL_HOST: "utilities.${DOMAIN}"
+      LETSENCRYPT_HOST: "utilities.${DOMAIN}"
+
+  utilities-worker:
+    <<: *app
+    profiles: [apps, utilities]
+    image: blocksos/prod-blocks-utilities-worker:${UTILITIES_TAG}
+    container_name: utilities-worker
+    environment:
+      <<: *app-env
+
+  # ------------------------------------------------------------------ EDGE
+  # TLS for every web app. The network aliases make https://<svc>.<DOMAIN> resolve to the proxy inside
+  # the network too, so service-to-service calls (OIDC issuer, PUBLIC_CERT_URL) do not leave the host.
+  nginx-proxy:
+    profiles: [edge]
+    image: nginxproxy/nginx-proxy:1.11
+    container_name: nginx-proxy
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    volumes:
+      - /var/run/docker.sock:/tmp/docker.sock:ro
+      - ./proxy.conf:/etc/nginx/conf.d/blocks.conf:ro
+      - nginx_certs:/etc/nginx/certs
+      - nginx_html:/usr/share/nginx/html
+    networks:
+      default:
+        aliases:
+          - os.${DOMAIN}
+          - iam.${DOMAIN}
+          - release.${DOMAIN}
+          - utilities.${DOMAIN}
+
+  acme-companion:
+    profiles: [edge]
+    image: nginxproxy/acme-companion:2.8
+    container_name: acme-companion
+    restart: unless-stopped
+    depends_on: [nginx-proxy]
+    environment:
+      DEFAULT_EMAIL: "${LETSENCRYPT_EMAIL:-}"
+      NGINX_PROXY_CONTAINER: nginx-proxy
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - nginx_certs:/etc/nginx/certs
+      - nginx_html:/usr/share/nginx/html
+      - acme_state:/etc/acme.sh
+
+  # The root tenant's PUBLIC JWT certificate (written by `setup.sh cert` to output/) at
+  # https://os.<DOMAIN>/certs/blocks-public.pfx. Every service downloads it to validate tokens.
+  public-cert:
+    profiles: [edge]
+    image: nginx:1.27-alpine
+    container_name: public-cert
+    restart: unless-stopped
+    environment:
+      VIRTUAL_HOST: "os.${DOMAIN}"
+      VIRTUAL_PATH: "/certs/"
+      VIRTUAL_PORT: "80"
+    volumes:
+      - ../output:/usr/share/nginx/html/certs:ro
+
+  # ------------------------------------------------------------------ INFRA (optional)
+  redis:
+    profiles: [infra]
+    image: redis:8-alpine
+    container_name: redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: [redis_data:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  rabbitmq:
+    profiles: [infra]
+    image: rabbitmq:4-management
+    container_name: rabbitmq
+    restart: unless-stopped
+    ports: ["127.0.0.1:15672:15672"]           # management UI, this host only
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-blocks}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS}
+    volumes: [rabbitmq_data:/var/lib/rabbitmq]
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  mongodb:
+    profiles: [mongodb]
+    image: mongo:8
+    container_name: mongodb
+    restart: unless-stopped
+    ports: ["127.0.0.1:27017:27017"]           # for setup.sh on this host: MONGO_URI=mongodb://...@localhost:27017/?authSource=admin
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_USER}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASS}
+    volumes: [mongo_data:/data/db]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.runCommand({ ping: 1 }).ok"]
+      interval: 10s
+      timeout: 10s
+      retries: 15
+
+volumes:
+  nginx_certs:
+  nginx_html:
+  acme_state:
+  redis_data:
+  rabbitmq_data:
+  mongo_data:
