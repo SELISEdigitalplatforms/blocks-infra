@@ -219,6 +219,14 @@ services:
     environment:
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-blocks}
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS}
+    # Refuse to start without a password. Checked here, not with ${RABBITMQ_PASS:?}: compose
+    # interpolates every service, so :? would break clients that bring their own RabbitMQ.
+    entrypoint:
+      - sh
+      - -c
+      - '[ -n "$$RABBITMQ_DEFAULT_PASS" ] || { echo "ERROR: RABBITMQ_PASS is empty in client.env" >&2; exit 1; }; exec docker-entrypoint.sh "$$@"'
+      - rabbitmq
+    command: ["rabbitmq-server"]
     volumes: [rabbitmq_data:/var/lib/rabbitmq]
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
@@ -235,6 +243,15 @@ services:
     environment:
       MONGO_INITDB_ROOT_USERNAME: ${MONGO_USER}
       MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASS}
+    # Without both values mongo:8 starts with NO authentication, so refuse to start instead.
+    # Checked here, not with ${MONGO_PASS:?}: compose interpolates every service, so :? would
+    # break clients that bring their own MongoDB.
+    entrypoint:
+      - sh
+      - -c
+      - '[ -n "$$MONGO_INITDB_ROOT_USERNAME" ] && [ -n "$$MONGO_INITDB_ROOT_PASSWORD" ] || { echo "ERROR: MONGO_USER and MONGO_PASS must be set in client.env" >&2; exit 1; }; exec docker-entrypoint.sh "$$@"'
+      - mongodb
+    command: ["mongod"]
     volumes: [mongo_data:/data/db]
     healthcheck:
       test: ["CMD", "mongosh", "--quiet", "--eval", "db.runCommand({ ping: 1 }).ok"]
