@@ -50,7 +50,7 @@ cp client.env.example client.env    # then fill it in with the user's values
 
 | Needed for | Settings in `client.env` |
 |---|---|
-| Step 1 | `MONGO_URI`, `DOMAIN`, `PUBLIC_CERT_URL`. Optional: `*_URL` when a service isn't at `https://<service>.<DOMAIN>`, `MAIL_HOST` and the other `MAIL_*` except the password, `STORAGE_*` (so the console's CSP is right from the start). |
+| Step 1 | `MONGO_URI`, `DOMAIN`, `PUBLIC_CERT_URL`. Optional: `*_URL` when a service isn't at `https://<service>.<DOMAIN>`, `MAIL_HOST` and the other `MAIL_*` except the password, `STORAGE_*` (so the console's CSP is right from the start), and for the Blocks CLI `CLI_CLIENT_ID`, `INSTANCE_NAME`, `PUBLIC_API_BASE_URL`, `API_ROUTING` (leave empty unless the user gives values). |
 | Step 2 | `CERT_STORAGE` (`mongodb` or `keyvault`). For `keyvault`: `KEYVAULT_URL` and `KEYVAULT_TENANT_ID`/`KEYVAULT_CLIENT_ID`/`KEYVAULT_CLIENT_SECRET`, or an `az login`. |
 | Step 4 | `STORAGE_PROVIDER` (`azure`, `aws`, `s3compatible`, `sftp`) and that provider's `STORAGE_*` values |
 | Step 5 | `MAIL_HOST`, `MAIL_PORT`, `MAIL_ENABLE_SSL`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAIL_SENDER_NAME`, `MAIL_SENDER_ADDRESS` |
@@ -66,15 +66,23 @@ cp client.env.example client.env    # then fill it in with the user's values
 bash setup.sh db
 ```
 Restores the template databases (`BlocksRootDb`, `BlocksConfiguration`) into `MONGO_URI` and applies
-`client.env`: service URLs, sign-in clients and their secrets, mail server, CSP.
+`client.env`: service URLs, sign-in clients and their secrets, mail server, CSP, the Blocks CLI's
+sign-in client and the instance discovery values.
 
-**Done when** it prints `Step 1 done` and the list of service URLs. Check the URLs with the user.
+**Done when** it prints `Step 1 done`, the list of service URLs and the `CLI client`, `Instance name`
+and `Public API` lines, and the output has a `cli: inserted`, `cli: replaced` or `cli: updated` line.
+Check the URLs with the user. `SKIP cli: no template registration` means the template has no client
+registrations at all: report it, the rest of step 1 is still done.
 
 | `ERROR:` says | Do |
 |---|---|
 | `cannot connect with MONGO_URI` | Fix `MONGO_URI` or the network or firewall |
 | `BlocksRootDb already holds data` | Blocks is already installed there. To apply changed settings: `bash setup.sh db --reconfigure`. To start over: ask the user, then `FORCE_RESTORE=1 bash setup.sh db` |
 | `… is not set in …` | Ask the user for that value |
+| `CLI_CLIENT_ID must …`, `INSTANCE_NAME must …`, `PUBLIC_API_BASE_URL must …`, `API_ROUTING must …` | Nothing was changed. Ask the user for a valid value, or leave the setting empty for its default |
+
+`WARNING: this MongoDB is a standalone server` is not an error: step 1 continues. Tell the user that
+OS Data gateway batch requests will fail until the MongoDB is a replica set (README, MongoDB).
 
 ### Step 2: JWT signing certificate
 

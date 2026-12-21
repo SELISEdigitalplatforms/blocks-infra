@@ -65,6 +65,15 @@ done < "$ENV_FILE"
 [[ -n "${MONGO_URI:-}" && "$MONGO_URI" != *"<"* ]] || fail "MONGO_URI is not set in $ENV_FILE"
 [[ -n "${DOMAIN:-}" && "$DOMAIN" != *example.com ]] || fail "DOMAIN is not set in $ENV_FILE"
 [[ -n "${PUBLIC_CERT_URL:-}" && "$PUBLIC_CERT_URL" != *example.com* ]] || fail "PUBLIC_CERT_URL is not set in $ENV_FILE"
+# CLI sign-in and instance discovery (all optional; checked before anything is restored or generated).
+[[ -z "${CLI_CLIENT_ID:-}" || "$CLI_CLIENT_ID" =~ ^[A-Za-z0-9._-]{1,128}$ ]] \
+  || fail "CLI_CLIENT_ID must be 1-128 characters of letters, digits, '.', '_' or '-'"
+[[ -z "${INSTANCE_NAME:-}" || ( ${#INSTANCE_NAME} -le 100 && ! "$INSTANCE_NAME" =~ [[:cntrl:]] ) ]] \
+  || fail "INSTANCE_NAME must be at most 100 characters without control characters"
+[[ -z "${PUBLIC_API_BASE_URL:-}" || "$PUBLIC_API_BASE_URL" =~ ^https:// || "$PUBLIC_API_BASE_URL" =~ ^http://localhost([:/]|$) ]] \
+  || fail "PUBLIC_API_BASE_URL must start with https:// (or http://localhost)"
+[[ -z "${API_ROUTING:-}" || "$API_ROUTING" == gateway || "$API_ROUTING" == os-host ]] \
+  || fail "API_ROUTING must be gateway or os-host (got '$API_ROUTING')"
 need mongosh openssl
 case "$CMD" in
   db) [[ $RECONFIGURE == 1 ]] || need mongorestore
@@ -94,6 +103,15 @@ export IAM_URL="${IAM_URL:-https://iam.$DOMAIN}"
 export IAM_INTERNAL_URL="${IAM_INTERNAL_URL:-$IAM_URL}"
 export OS_URL="${OS_URL:-https://os.$DOMAIN}"
 export PUBLIC_PFX_URL="$PUBLIC_CERT_URL"
+# Instance discovery: routing is "gateway" only when a separate public API base is given.
+export CLI_CLIENT_ID="${CLI_CLIENT_ID:-4a633b13-1108-4fbf-84fd-b196c9dcdee2}"
+export INSTANCE_NAME="${INSTANCE_NAME:-$DOMAIN}"
+if [[ -z "${API_ROUTING:-}" ]]; then
+  if [[ -n "${PUBLIC_API_BASE_URL:-}" ]]; then API_ROUTING=gateway; else API_ROUTING=os-host; fi
+fi
+export API_ROUTING
+PUBLIC_API_BASE_URL="${PUBLIC_API_BASE_URL:-$OS_URL}"
+export PUBLIC_API_BASE_URL="${PUBLIC_API_BASE_URL%/}"
 export BLOCKS_MONGO_URI="$MONGO_URI"
 
 # File storage. The console's CSP must allow the storage host for file previews: when CSP_STORAGE_SRC is
@@ -229,6 +247,15 @@ cmd_db() {
   step "1 database: connect"
   local existing; existing="$(tenant_count)"
   say "connected; BlocksRootDb tenants: $existing"
+  # Transactions (OS Data gateway batch requests) need a replica set; a standalone server refuses them.
+  local rs; rs="$(msh 'const h = db.hello(); print(h.setName || (h.msg === "isdbgrid" ? "sharded" : ""))' 2>/dev/null || true)"
+  if [[ -z "$rs" ]]; then
+    say "WARNING: this MongoDB is a standalone server, not a replica set. Blocks runs, but OS Data gateway"
+    say "         batch requests (all-or-nothing transactions) will fail. Use a replica set (deploy/'s mongodb"
+    say "         profile is one, MongoDB Atlas is one) or convert this server: see README, MongoDB."
+  else
+    say "replica set: $rs (transactions available)"
+  fi
   if [[ $RECONFIGURE == 0 ]]; then
     step "1 database: restore the template"
     [[ "$existing" == 0 || "${FORCE_RESTORE:-0}" == 1 ]] \
@@ -250,6 +277,9 @@ cmd_db() {
     v="$(echo "$s" | tr '[:lower:]' '[:upper:]')_URL"; u="${!v:-https://$s.$DOMAIN}"
     printf '  %-10s %s%s\n' "$s" "${u%/}" "$([[ -z "${!v:-}" && ! "$s" =~ ^(os|iam|release|utilities)$ ]] && echo '   (default)')"
   done
+  say ""
+  printf '  %-14s %s\n' "CLI client" "$CLI_CLIENT_ID" "Instance name" "$INSTANCE_NAME" \
+    "Public API" "$PUBLIC_API_BASE_URL (routing: $API_ROUTING)"
   if [[ $RECONFIGURE == 1 ]]; then
     say ""; say "If the services are running: clear Redis (FLUSHALL) and restart them."
   else
