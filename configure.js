@@ -14,11 +14,12 @@
 //   1  service URLs           every template host (dev-*.blocksdevelopers.com, api gateway, ...)
 //                             rewritten to https://<svc>.<DOMAIN> in all configuration documents
 //   2  platform OIDC clients  IdentityProviders + OidcClientRegistrations (blocks-*): install-own
-//                             inline secret, vault reference cleared, redirect/issuer URLs
+//                             inline secret, vault reference cleared, redirect/issuer URLs;
+//                             the CLI's public device-flow client (CLI_CLIENT_ID) updated, replaced or added
 //   3  root client credential install-own inline secret (used by `blocks` for the bootstrap)
 //   4  tenants                DB connection string, root tenant domains / issuer / JWT certificate
 //   5  service secrets        blocks-secret-* (KeyValueStores + legacy Secrets): domain, cookie
-//                             domain, CSP storage host
+//                             domain, CSP storage host, instance discovery values (FrontendRuntime:BLOCKS_*)
 //   6  identity               account-action links (activation / password reset e-mails)
 //   7  mail                   the platform's default outbound mail server (no password: setup.sh mail, step 5)
 //   8  report                 hosts that have no local service (left as they are)
@@ -41,6 +42,14 @@ const TENANT_DB_CONN  = env('TENANT_DB_CONNECTION_STRING');
 const IAM_INTERNAL    = env('IAM_INTERNAL_URL', 'http://iam-api:5000');
 const PUBLIC_PFX_URL  = env('PUBLIC_PFX_URL', 'http://blocks-proxy/local-certificates/blocks-public.pfx');
 const CSP_STORAGE_SRC = env('CSP_STORAGE_SRC', '');   // empty = leave the template's CSP as it is
+// CLI sign-in and instance discovery (GET https://os.<DOMAIN>/.well-known/blocks.json). setup.sh validates
+// these and exports them resolved; the same defaults apply when this file is run by hand.
+const CLI_DEFAULT_ID  = '4a633b13-1108-4fbf-84fd-b196c9dcdee2';   // SELISE cloud's CLI client = the CLI's compiled default
+const CLI_CLIENT_ID   = env('CLI_CLIENT_ID', CLI_DEFAULT_ID);
+const INSTANCE_NAME   = env('INSTANCE_NAME', DOMAIN);
+const PUBLIC_API_IN   = env('PUBLIC_API_BASE_URL', '');           // empty = the OS host (os-host routing)
+const API_ROUTING     = env('API_ROUTING', PUBLIC_API_IN ? 'gateway' : 'os-host');
+if (!/^(gateway|os-host)$/.test(API_ROUTING)) throw new Error("configure.js: API_ROUTING must be gateway or os-host (got '" + API_ROUTING + "')");
 
 // Every Blocks service / app the template points at. <NAME>_URL overrides https://<name>.<DOMAIN>.
 const SERVICE_ENV = {
@@ -54,6 +63,7 @@ for (const [s, v] of Object.entries(SERVICE_ENV)) URL[s] = env(v, 'https://' + s
 for (const a of ['data', 'logic', 'localization', 'monitor', 'console', 'one']) URL[a] = URL.os;
 URL.idp = URL.iam;
 const IAM = URL.iam;
+const PUBLIC_API_BASE_URL = (PUBLIC_API_IN || URL.os).replace(/\/+$/, '');
 // Hosts that answer in this install (root tenant Applications): the core four, plus every optional
 // service whose URL was set explicitly.
 const DEPLOYED = ['os', 'iam', 'release', 'utilities']
@@ -163,7 +173,14 @@ root.IdentityProviders.find({ Provider: /^blocks-/i }).forEach(p => {
   root.IdentityProviders.updateOne({ _id: p._id }, { $set: set });
   idpN++;
 });
+// The CLI client: matched by its id (configured or SELISE default) or its name, never by redirect URI.
+// It is a public device-flow client, so the loop below (which gives every platform client a secret) skips it.
+const CLI_IDS = Array.from(new Set([CLI_CLIENT_ID, CLI_DEFAULT_ID]));
+const CLI_FILTER = { $or: [{ _id: { $in: CLI_IDS } }, { ClientId: { $in: CLI_IDS } }, { ClientName: /^blocks[ -]cli$/i }] };
+const cliMatches = root.OidcClientRegistrations.find(CLI_FILTER).toArray();
+const isCli = new Set(cliMatches.map(d => String(d._id)));
 root.OidcClientRegistrations.find({ $or: [{ ClientName: /^blocks[- ]/i }, { ClientName: 'Device flow root' }] }).forEach(r => {
+  if (isCli.has(String(r._id))) return;
   const svc = serviceOf(r.ClientName);
   const clientId = r.ClientId || r._id;
   const redirects = (r.RedirectUris || []).filter(u => !LEFT_RE.test(u));
@@ -178,6 +195,50 @@ root.OidcClientRegistrations.find({ $or: [{ ClientName: /^blocks[- ]/i }, { Clie
   regN++;
 });
 print('2    platform OIDC clients: ' + idpN + ' identity provider(s), ' + regN + ' registration(s)');
+
+// IAM finds a client by _id (ItemId), so the CLI registration's _id and ClientId are both CLI_CLIENT_ID.
+// Device flow (IsDeviceFlowClient) allows the device_code and refresh_token grants; public, no secret.
+const CLI_FIELDS = {
+  ClientId: CLI_CLIENT_ID,
+  ClientName: 'Blocks CLI',
+  ClientSecret: null,
+  ClientSecretReference: null,
+  ClientType: 'public',
+  TokenEndpointAuthMethod: 'none',
+  RedirectUris: [],
+  PostLogoutRedirectUris: [],
+  AllowedScopes: ['openid', 'profile', 'offline_access'],
+  IsActive: true,
+  IsDeviceFlowClient: true,
+  ExternalDiscoveryEndpoint: IAM + '/' + ROOT_TENANT_ID + '/.well-known/openid-configuration',
+  LastUpdatedDate: now,
+};
+const cliKeep = cliMatches.find(d => String(d._id) === CLI_CLIENT_ID);
+if (cliKeep) {
+  // Keep the registration that already has the configured id; drop any other CLI registration.
+  const others = cliMatches.filter(d => d !== cliKeep).map(d => d._id);
+  if (others.length) root.OidcClientRegistrations.deleteMany({ _id: { $in: others } });
+  root.OidcClientRegistrations.updateOne({ _id: cliKeep._id }, { $set: CLI_FIELDS });
+  print('2    cli: updated (ClientId: ' + CLI_CLIENT_ID + ')' + (others.length ? ', ' + others.length + ' other CLI registration(s) removed' : ''));
+} else {
+  // Replace a CLI registration with another id (e.g. a source environment's), or add one cloned from a
+  // platform registration of the template, so the fields this script does not set have working values.
+  const base = cliMatches[0]
+    || root.OidcClientRegistrations.findOne({ ClientName: /^blocks[ -]os$/i })
+    || root.OidcClientRegistrations.findOne({ $or: [{ ClientName: /^blocks[- ]/i }, { ClientName: 'Device flow root' }], _id: { $nin: cliMatches.map(d => d._id) } });
+  if (!base) {
+    print('2    SKIP cli: no template registration');
+  } else {
+    const doc = Object.assign({}, base, CLI_FIELDS, { _id: CLI_CLIENT_ID, CreatedDate: now });
+    if (!cliMatches.length) {
+      // Cloned from a console client: none of its console sign-in behaviour applies to the CLI.
+      Object.assign(doc, { RegisterAsIdentityProvider: false, IsAutoRedirect: false, FrontChannelLogoutUri: null, BackChannelLogoutUri: null });
+    }
+    if (cliMatches.length) root.OidcClientRegistrations.deleteMany({ _id: { $in: cliMatches.map(d => d._id) } });
+    root.OidcClientRegistrations.insertOne(doc);
+    print('2    cli: ' + (cliMatches.length ? 'replaced' : 'inserted') + ' (ClientId: ' + CLI_CLIENT_ID + ')');
+  }
+}
 
 // ---------------------------------------------------------------- 3. root client credential
 let credN = 0;
@@ -217,8 +278,27 @@ function setKey(container, base, flatKey, value, onlyIfPresent) {
   for (const p of parts) { if (node && typeof node === 'object' && p in node) node = node[p]; else { nestedPresent = false; break; } }
   if (onlyIfPresent && !hasFlat && !nestedPresent) return null;
   if (hasFlat || base === 'KeyPairs') return [base + '.' + flatKey, value];
+  // A new key follows its siblings: flat when the document already keeps this section flat.
+  const flatSiblings = !nestedPresent && parts.length > 1 && container &&
+    Object.keys(container).some(k => k.startsWith(parts[0] + ':'));
+  if (flatSiblings) return [base + '.' + flatKey, value];
   return [base + '.' + parts.join('.'), value];
 }
+// Keys removed from every service secret document, flat ("A:B") or nested ({A:{B}}), when present.
+function unsetKey(container, base, flatKey) {
+  const out = [];
+  if (container && Object.prototype.hasOwnProperty.call(container, flatKey)) out.push(base + '.' + flatKey);
+  const parts = flatKey.split(':');
+  let node = container, present = true;
+  for (const p of parts) { if (node && typeof node === 'object' && p in node) node = node[p]; else { present = false; break; } }
+  if (present && base !== 'KeyPairs') out.push(base + '.' + parts.join('.'));
+  return out;
+}
+// An update with only the non-empty operators ($set {} is rejected by MongoDB).
+const ops = (set, unset) => Object.assign({}, Object.keys(set).length ? { $set: set } : {}, Object.keys(unset).length ? { $unset: unset } : {});
+const SECRET_REMOVE = [
+  'FrontendRuntime:BLOCKS_PLATFORM_VERSION',   // written by the release pipeline or left unset; never the template's
+];
 const SECRET_SETTINGS = [
   // [key, value, onlyIfPresent]
   ['IamCookieDomain', DOMAIN, true],
@@ -230,6 +310,11 @@ const SECRET_SETTINGS = [
   ['ClienCredentialsTokenEndpoint', IAM_INTERNAL + '/api/oidc/token', true],
   ['FrontendRuntime:BLOCKS_BASE_DOMAIN', DOMAIN, true],
   ['FrontendRuntime:BLOCKS_X_BLOCKS_KEY', ROOT_TENANT_ID, true],
+  // Instance discovery (/.well-known/blocks.json): always written, so template values never leak through.
+  ['FrontendRuntime:BLOCKS_CLI_CLIENT_ID', CLI_CLIENT_ID, false],
+  ['FrontendRuntime:BLOCKS_INSTANCE_NAME', INSTANCE_NAME, false],
+  ['FrontendRuntime:BLOCKS_PUBLIC_API_BASE_URL', PUBLIC_API_BASE_URL, false],
+  ['FrontendRuntime:BLOCKS_API_ROUTING', API_ROUTING, false],
   ['Csp:ExtraConnectSrc', CSP_STORAGE_SRC, false],
   ['Csp:ExtraImgSrc', CSP_STORAGE_SRC, false],
   ['Csp:ExtraFrameSrc', CSP_STORAGE_SRC, false],
@@ -243,7 +328,11 @@ for (const d of [root, conf]) {
       if (k.startsWith('Csp:') && (doc.Key !== 'blocks-secret-os-net-react' || !CSP_STORAGE_SRC)) continue;
       const e = setKey(doc.Value || {}, 'Value', k, v, onlyIfPresent); if (e) set[e[0]] = e[1];
     }
-    if (Object.keys(set).length) { d.KeyValueStores.updateOne({ _id: doc._id }, { $set: set }); n++; }
+    const unset = {};
+    for (const k of SECRET_REMOVE) for (const p of unsetKey(doc.Value || {}, 'Value', k)) unset[p] = '';
+    if (Object.keys(set).length || Object.keys(unset).length) {
+      d.KeyValueStores.updateOne({ _id: doc._id }, ops(set, unset)); n++;
+    }
   });
   d.Secrets.find({ SecretKey: /^blocks-/ }).forEach(doc => {
     const set = {};
@@ -251,7 +340,11 @@ for (const d of [root, conf]) {
       if (k.startsWith('Csp:')) continue;
       const e = setKey(doc.KeyPairs || {}, 'KeyPairs', k, v, onlyIfPresent); if (e) set[e[0]] = e[1];
     }
-    if (Object.keys(set).length) { d.Secrets.updateOne({ _id: doc._id }, { $set: set }); n++; }
+    const unset = {};
+    for (const k of SECRET_REMOVE) for (const p of unsetKey(doc.KeyPairs || {}, 'KeyPairs', k)) unset[p] = '';
+    if (Object.keys(set).length || Object.keys(unset).length) {
+      d.Secrets.updateOne({ _id: doc._id }, ops(set, unset)); n++;
+    }
   });
   print('5    ' + d.getName() + ': service secret documents updated: ' + n);
 }
