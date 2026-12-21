@@ -81,6 +81,9 @@ registrations at all: report it, the rest of step 1 is still done.
 | `… is not set in …` | Ask the user for that value |
 | `CLI_CLIENT_ID must …`, `INSTANCE_NAME must …`, `PUBLIC_API_BASE_URL must …`, `API_ROUTING must …` | Nothing was changed. Ask the user for a valid value, or leave the setting empty for its default |
 
+`WARNING: this MongoDB is a standalone server` is not an error: step 1 continues. Tell the user that
+OS Data gateway batch requests will fail until the MongoDB is a replica set (README, MongoDB).
+
 ### Step 2: JWT signing certificate
 
 ```bash

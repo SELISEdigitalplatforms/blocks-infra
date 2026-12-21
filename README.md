@@ -82,7 +82,7 @@ docker compose -f deploy/docker-compose.yml --env-file client.env --profile edge
 | `apps` | all service containers (per service: `os`, `iam`, `release`, `utilities`) | always |
 | `edge` | `nginx-proxy` + `acme-companion` (Let's Encrypt for every service URL), and `output/blocks-public.pfx` at `https://os.<DOMAIN>/certs/blocks-public.pfx` | the host is the public entry point |
 | `infra` | Redis, RabbitMQ | the client has neither |
-| `mongodb` | MongoDB | the client has none. Run it before step 1, and set `TENANT_DB_CONNECTION_STRING` to the in-network address (`…@mongodb:27017/…`) |
+| `mongodb` | MongoDB, as the one-node replica set `rs0` | the client has none. Start it before step 1 and wait until it is healthy (`… --profile mongodb up -d --wait mongodb`). From this host, `MONGO_URI` ends in `?authSource=admin&directConnection=true`; set `TENANT_DB_CONNECTION_STRING` to the in-network address `…@mongodb:27017/?authSource=admin&replicaSet=rs0` |
 
 With the `edge` profile, set `PUBLIC_CERT_URL=https://os.<DOMAIN>/certs/blocks-public.pfx`. DNS of the
 four service hosts must point at this host, with ports 80 and 443 open.
@@ -105,6 +105,19 @@ host with routing `os-host`.
 The document is served only by an OS image that contains the discovery endpoint (blocks-os `dev`/`stg`
 builds today, not yet the `prod-*` tags). The CLI client works either way: `blocks login` uses it
 through device flow.
+### MongoDB
+
+The OS Data gateway's batch requests run as MongoDB transactions, and MongoDB allows transactions only
+on a replica set. A client's own MongoDB should therefore be a replica set (a one-node set is enough) or
+MongoDB Atlas; step 1 prints `WARNING: this MongoDB is a standalone server` when it is not. Blocks
+still runs on a standalone server, but batch requests fail.
+
+The `mongodb` profile of `deploy/` is already the one-node replica set `rs0`: its healthcheck
+([deploy/mongo-rs.js](deploy/mongo-rs.js)) initiates the set on the first start, with the member
+`mongodb:27017`, and reports healthy once the node is primary. To convert a client's standalone server,
+restart `mongod` with `--replSet rs0` (and `--keyFile` when auth is on), then run
+`rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "<host>:27017" }] })` once, with `<host>` the name
+the services use.
 
 ### Finish
 

@@ -16,7 +16,8 @@
 #   edge        nginx-proxy + Let's Encrypt (acme-companion) + the public JWT certificate at
 #               https://os.<DOMAIN>/certs/blocks-public.pfx  (= PUBLIC_CERT_URL)
 #   infra       Redis + RabbitMQ, for a client that has neither
-#   mongodb     MongoDB, for a client that has none (then MONGO_URI for setup.sh is this one)
+#   mongodb     MongoDB, for a client that has none (then MONGO_URI for setup.sh is this one). It runs
+#               as the one-node replica set rs0: transactions (OS Data gateway batches) need one.
 #
 # MongoDB holds the configuration: steps 1-2 (setup.sh db, setup.sh cert) must be done before the
 # services start. The client's Azure Key Vault (KEYVAULT_*) is required: storage keys, the mail
@@ -231,16 +232,34 @@ services:
     image: mongo:8
     container_name: mongodb
     restart: unless-stopped
-    ports: ["127.0.0.1:27017:27017"]           # for setup.sh on this host: MONGO_URI=mongodb://...@localhost:27017/?authSource=admin
+    # For setup.sh on this host: MONGO_URI=mongodb://...@localhost:27017/?authSource=admin&directConnection=true
+    ports: ["127.0.0.1:27017:27017"]
     environment:
       MONGO_INITDB_ROOT_USERNAME: ${MONGO_USER}
       MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASS}
-    volumes: [mongo_data:/data/db]
+    volumes:
+      - mongo_data:/data/db
+      - ./mongo-rs.js:/etc/blocks/mongo-rs.js:ro
+    # One-node replica set rs0, so that transactions work (OS Data gateway batch requests). With auth
+    # on, a replica set needs a keyfile: written fresh and random on every start (a one-member set never
+    # needs the old one), never stored outside the container. The image entrypoint then makes
+    # /data/configdb readable by mongod. The oplog is capped at 1024 MB instead of 5% of the disk.
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -eo pipefail
+        umask 077
+        head -c 756 /dev/urandom | base64 -w0 > /data/configdb/keyfile
+        chmod 0400 /data/configdb/keyfile
+        exec docker-entrypoint.sh mongod --replSet rs0 --keyFile /data/configdb/keyfile --bind_ip_all --oplogSize 1024
+    # Initiates rs0 on first start (member mongodb:27017) and is healthy only once this node is primary:
+    # wait for it before step 1 (docker compose ... --profile mongodb up -d --wait mongodb).
     healthcheck:
-      test: ["CMD", "mongosh", "--quiet", "--eval", "db.runCommand({ ping: 1 }).ok"]
+      test: ["CMD", "mongosh", "--nodb", "--quiet", "/etc/blocks/mongo-rs.js"]
       interval: 10s
-      timeout: 10s
+      timeout: 15s
       retries: 15
+      start_period: 30s
 
 volumes:
   nginx_certs:
