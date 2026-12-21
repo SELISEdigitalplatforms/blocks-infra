@@ -92,6 +92,20 @@ On Kubernetes or another platform, devops uses the same images and the environme
 `BlocksSecret__*` connection strings and `KeyVault__*`. The full checklist is in
 [AGENTS.md](AGENTS.md#step-3-deploy-the-blocks-services-user-or-devops-then-verify).
 
+### The Blocks CLI on this install
+
+Step 1 also registers the CLI's sign-in client in IAM (`Blocks CLI`: public, device flow, no secret)
+and writes the values of the discovery document `https://os.<DOMAIN>/.well-known/blocks.json`: CLI
+client id, instance name, public API base URL and routing. Template values from the source
+environment are replaced, and a template `BLOCKS_PLATFORM_VERSION` is removed. The settings are
+`CLI_CLIENT_ID`, `INSTANCE_NAME`, `PUBLIC_API_BASE_URL` and `API_ROUTING` in `client.env` (all
+optional; see the comments there). With the defaults, `deploy/` (no API gateway) advertises the OS
+host with routing `os-host`.
+
+The document is served only by an OS image that contains the discovery endpoint (blocks-os `dev`/`stg`
+builds today, not yet the `prod-*` tags). The CLI client works either way: `blocks login` uses it
+through device flow.
+
 ### Finish
 
 1. Clear Redis (`FLUSHALL`) and restart the services.
@@ -103,7 +117,7 @@ On Kubernetes or another platform, devops uses the same images and the environme
 
 | Need | Command |
 |---|---|
-| Re-apply changed settings (URLs, mail server, …) | `bash setup.sh db --reconfigure`, then `FLUSHALL` Redis and restart |
+| Re-apply changed settings (URLs, mail server, CLI client, …) | `bash setup.sh db --reconfigure`, then `FLUSHALL` Redis and restart |
 | Change file storage (replaces `Default`) | `bash setup.sh storage` |
 | Change the mail password | `bash setup.sh mail` |
 | Move the private certificate (MongoDB ↔ Key Vault) | change `CERT_STORAGE`, then `bash setup.sh cert` |
