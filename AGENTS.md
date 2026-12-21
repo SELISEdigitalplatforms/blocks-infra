@@ -76,6 +76,9 @@ Restores the template databases (`BlocksRootDb`, `BlocksConfiguration`) into `MO
 | `BlocksRootDb already holds data` | Blocks is already installed there. To apply changed settings: `bash setup.sh db --reconfigure`. To start over: ask the user, then `FORCE_RESTORE=1 bash setup.sh db` |
 | `… is not set in …` | Ask the user for that value |
 
+`WARNING: this MongoDB is a standalone server` is not an error: step 1 continues. Tell the user that
+OS Data gateway batch requests will fail until the MongoDB is a replica set (README, MongoDB).
+
 ### Step 2: JWT signing certificate
 
 ```bash

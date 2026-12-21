@@ -229,6 +229,15 @@ cmd_db() {
   step "1 database: connect"
   local existing; existing="$(tenant_count)"
   say "connected; BlocksRootDb tenants: $existing"
+  # Transactions (OS Data gateway batch requests) need a replica set; a standalone server refuses them.
+  local rs; rs="$(msh 'const h = db.hello(); print(h.setName || (h.msg === "isdbgrid" ? "sharded" : ""))' 2>/dev/null || true)"
+  if [[ -z "$rs" ]]; then
+    say "WARNING: this MongoDB is a standalone server, not a replica set. Blocks runs, but OS Data gateway"
+    say "         batch requests (all-or-nothing transactions) will fail. Use a replica set (deploy/'s mongodb"
+    say "         profile is one, MongoDB Atlas is one) or convert this server: see README, MongoDB."
+  else
+    say "replica set: $rs (transactions available)"
+  fi
   if [[ $RECONFIGURE == 0 ]]; then
     step "1 database: restore the template"
     [[ "$existing" == 0 || "${FORCE_RESTORE:-0}" == 1 ]] \
